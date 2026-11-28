@@ -6,9 +6,15 @@ from __future__ import annotations
 
 import copy
 import time
+from datetime import datetime
 from typing import Any
 
 from app.seed import SEED_ROWS
+
+
+def iso_now() -> str:
+    """统一的事件时间格式：本地时间、精确到秒。"""
+    return datetime.now().isoformat(timespec="seconds")
 
 
 class Store:
@@ -24,6 +30,11 @@ class Store:
         self._idempotency: dict[str, dict[str, Any]] = {}
         # 冻结标记：被不合格处置关联的记录 id -> True
         self._frozen: dict[tuple[str, int], str] = {}
+        # 门禁回执：receipt_id -> 回执快照。回执记录的是“当时看过的那份签收依据”。
+        self._gate_receipts: dict[str, dict[str, Any]] = {}
+        self._receipt_seq = 0
+        # 工序推进请求日志：request_id -> 请求状态（pending/succeeded/failed）
+        self._requests: dict[str, dict[str, Any]] = {}
         # 初始化建种子血缘索引
         self._build_lineage_from_seed()
 
@@ -68,6 +79,7 @@ class Store:
     def log_event(self, module: str, entry_id: int, action: str, detail: dict[str, Any] | None = None) -> None:
         self._events.append({
             "ts": time.time(),
+            "at": iso_now(),
             "module": module,
             "entry_id": entry_id,
             "action": action,
@@ -109,6 +121,10 @@ class Store:
         """返回批次血缘链中所有原始记录引用（不含当前数据副本）。"""
         return [dict(e) for e in self._lineage.get(batch_no, [])]
 
+    def batch_exists(self, batch_no: str) -> bool:
+        """批次是否已在本仓库的血缘索引中登记。"""
+        return bool(str(batch_no or "").strip()) and bool(self._lineage.get(str(batch_no).strip()))
+
     # ── 幂等 ──
 
     def check_idempotent(self, request_id: str) -> dict[str, Any] | None:
@@ -116,6 +132,96 @@ class Store:
 
     def record_idempotent(self, request_id: str, result: dict[str, Any]) -> None:
         self._idempotency[request_id] = dict(result)
+
+    # ── 门禁回执 ──
+    #
+    # 回执不是“永久通行证”：它只记录签发时看到的签收依据快照。
+    # 推进写草稿前必须拿回执再核对一次当前报告归属，归属变了就作废。
+
+    def next_receipt_id(self) -> str:
+        self._receipt_seq += 1
+        return f"GATE-{self._receipt_seq:06d}"
+
+    def save_receipt(self, receipt: dict[str, Any]) -> dict[str, Any]:
+        snapshot = copy.deepcopy(receipt)
+        self._gate_receipts[snapshot["receipt_id"]] = snapshot
+        return snapshot
+
+    def get_receipt(self, receipt_id: str) -> dict[str, Any] | None:
+        return self._gate_receipts.get(receipt_id)
+
+    def touch_receipt(self, receipt_id: str, request_id: str) -> None:
+        """记录回执最近一次被实际用于推进。"""
+        receipt = self._gate_receipts.get(receipt_id)
+        if receipt is not None:
+            receipt["last_used_at"] = iso_now()
+            receipt["last_request_id"] = request_id
+
+    def list_receipts(self, batch_no: str | None = None) -> list[dict[str, Any]]:
+        receipts = list(self._gate_receipts.values())
+        if batch_no:
+            receipts = [r for r in receipts if r.get("batch_no") == batch_no]
+        return [copy.deepcopy(r) for r in receipts]
+
+    # ── 推进请求日志（含在途、成功、失败）──
+
+    def get_request(self, request_id: str) -> dict[str, Any] | None:
+        record = self._requests.get(request_id)
+        return copy.deepcopy(record) if record else None
+
+    def begin_request(self, request_id: str, payload: dict[str, Any]) -> dict[str, Any]:
+        """登记一次推进请求为在途。已有记录则原样返回，不覆盖首次请求信息。"""
+        if request_id not in self._requests:
+            self._requests[request_id] = {
+                "request_id": request_id,
+                "status": "pending",
+                "payload": copy.deepcopy(payload),
+                "started_at": iso_now(),
+                "finished_at": None,
+                "message": "",
+                "entry_id": None,
+                "entry_module": None,
+                "receipt_id": None,
+                "evidence": [],
+                "error": None,
+            }
+        return copy.deepcopy(self._requests[request_id])
+
+    def finish_request(self, request_id: str, status: str, message: str,
+                       *, entry_id: int | None = None, entry_module: str | None = None,
+                       receipt_id: str | None = None, evidence: list[dict[str, Any]] | None = None,
+                       error: str | None = None) -> dict[str, Any]:
+        record = self._requests.get(request_id)
+        if record is None:
+            record = self.begin_request(request_id, {})
+        record.update({
+            "status": status,
+            "message": message,
+            "finished_at": iso_now(),
+            "entry_id": entry_id,
+            "entry_module": entry_module,
+            "receipt_id": receipt_id,
+            "evidence": copy.deepcopy(evidence or []),
+            "error": error,
+        })
+        return copy.deepcopy(record)
+
+    def update_request(self, request_id: str, **fields: Any) -> dict[str, Any]:
+        """写入请求执行过程中的关键状态（例如草稿已落库），供重提时回查。"""
+        record = self._requests.get(request_id)
+        if record is None:
+            record = self.begin_request(request_id, {})
+        record.update(fields)
+        return copy.deepcopy(record)
+
+    def list_requests(self, batch_no: str | None = None,
+                      status: str | None = None) -> list[dict[str, Any]]:
+        records = list(self._requests.values())
+        if batch_no:
+            records = [r for r in records if r.get("payload", {}).get("batch_no") == batch_no]
+        if status:
+            records = [r for r in records if r.get("status") == status]
+        return [copy.deepcopy(r) for r in records]
 
     # ── 冻结 ──
 

@@ -66,6 +66,7 @@
       <thead>
         <tr>
           <th v-for="column in meta.fields" :key="column">{{ column }}</th>
+          <th v-if="isProcessModule">签收依据</th>
           <th>当前状态</th>
           <th>可执行动作</th>
         </tr>
@@ -73,6 +74,9 @@
       <tbody>
         <tr v-for="row in rows" :key="String(row.id)" :data-testid="`row-${row.id}`" :data-status="String(row.status)">
           <td v-for="column in meta.fields" :key="column">{{ row[column] ?? '—' }}</td>
+          <td v-if="isProcessModule" class="evidence-cell" data-testid="row-evidence">
+            {{ evidenceText(row['签收依据']) }}
+          </td>
           <td>{{ row.status }}</td>
           <td class="row-actions">
             <button
@@ -103,7 +107,7 @@
           </td>
         </tr>
         <tr v-if="!rows.length">
-          <td :colspan="meta.fields.length + 2" class="empty-state">
+          <td :colspan="meta.fields.length + (isProcessModule ? 3 : 2)" class="empty-state">
             暂无{{ meta.name }}数据，可先登记{{ meta.entity }}
           </td>
         </tr>
@@ -114,8 +118,12 @@
       <form class="modal" @submit.prevent="submitCreate">
         <h3>登记{{ meta.entity }}</h3>
         <label v-for="field in meta.fields" :key="field" class="create-field">
-          <span>{{ field }}</span>
-          <input v-model="createValues[field]" :data-testid="`create-${field}`" required />
+          <span>{{ field }}<em v-if="isOptionalField(field)">（可不填，未填批次将保持待关联）</em></span>
+          <input
+            v-model="createValues[field]"
+            :data-testid="`create-${field}`"
+            :required="!isOptionalField(field)"
+          />
         </label>
         <div class="page-actions">
           <button class="btn" type="button" @click="showCreate = false">取消</button>
@@ -193,6 +201,18 @@ const statusSummary = computed(() =>
 
 function getProcessName(module: string): string {
   return PROCESS_NAMES[module] || module
+}
+
+function isOptionalField(field: string): boolean {
+  return (meta.optionalFields || []).includes(field)
+}
+
+function evidenceText(evidence: unknown): string {
+  const items = Array.isArray(evidence) ? evidence : []
+  if (!items.length) return '—'
+  return items
+    .map((item: any) => `${item.报告编号 || item.report_id}（归属 ${item.batch_no || '—'}）`)
+    .join('、')
 }
 
 function resetFilters() {
@@ -284,6 +304,8 @@ onMounted(reload)
 </script>
 
 <style scoped>
+.create-field em { color: #b45309; font-style: normal; font-size: 11px; }
+.evidence-cell { font-size: 11px; color: #1b5e20; max-width: 220px; }
 .trace-panel {
   margin-bottom: 12px;
   padding: 12px 16px;

@@ -1,4 +1,4 @@
-/** 跨模块流水线 API 客户端：批次追溯、工序推进、门禁检查。 */
+/** 跨模块流水线 API 客户端：批次追溯、工序推进、门禁检查与签收依据回查。 */
 import { fetchJson, request } from './client'
 
 const API = '/api/pipeline'
@@ -18,12 +18,74 @@ export interface TraceChain {
   frozen_count: number
 }
 
+/** 一份用到的签收依据：推进/回执里逐条说明看过哪份报告、归属哪批。 */
+export interface GateEvidence {
+  report_id: number
+  报告编号: string
+  检测机构: string
+  签发日期: string
+  batch_no: string
+  status: string
+  归属状态: string
+}
+
+export interface AttributionResult {
+  report_id: number
+  报告编号: string
+  检测机构: string
+  签发日期: string
+  status: string
+  已签收: boolean
+  批次号: string
+  归属状态: '已关联' | '待关联'
+  归属明确: boolean
+  原因: string
+  证据: Record<string, any>[]
+  建议归属: string | null
+  建议来源: string
+  归属变更历史: Record<string, any>[]
+  门禁资格批次: string | null
+}
+
 export interface GateDetail {
   batch_no: string
   passed: boolean
   message: string
-  testing_checks: { total: number; confirmed: number }
+  testing_checks: {
+    total: number
+    confirmed: number
+    eligible: number
+    pending_attribution: number
+    excluded: number
+  }
   certification_checks: { total: number; confirmed: number }
+  evidence: GateEvidence[]
+  evidence_summary: string
+  pending_attribution: AttributionResult[]
+  excluded_reports: AttributionResult[]
+  receipt_id?: string
+}
+
+export interface AdvanceResult {
+  ok: boolean
+  message: string
+  entry: Record<string, any>
+  gate_receipt_id?: string
+  evidence?: GateEvidence[]
+}
+
+export interface AdvanceRequestRecord {
+  request_id: string
+  status: 'pending' | 'succeeded' | 'failed'
+  payload: Record<string, any>
+  message: string
+  entry_id: number | null
+  entry_module: string | null
+  receipt_id: string | null
+  evidence: GateEvidence[]
+  error: string | null
+  started_at: string
+  finished_at: string | null
 }
 
 export interface WeightConservation {
@@ -42,18 +104,68 @@ export async function advanceBatch(
   batchNo: string,
   currentModule: string,
   currentEntryId: number,
-  requestId?: string
-): Promise<{ ok: boolean; message: string; entry: Record<string, any> }> {
+  requestId?: string,
+  gateReceiptId?: string,
+): Promise<AdvanceResult> {
   const params = new URLSearchParams({
     current_module: currentModule,
     current_entry_id: String(currentEntryId),
   })
   if (requestId) params.set('request_id', requestId)
+  if (gateReceiptId) params.set('gate_receipt_id', gateReceiptId)
   return fetchJson(`${API}/${batchNo}/advance?${params.toString()}`)
 }
 
-export async function checkGate(batchNo: string): Promise<{ ok: boolean; detail: GateDetail }> {
-  return fetchJson(`${API}/${batchNo}/gate`)
+export async function checkGate(
+  batchNo: string,
+  options: { currentModule?: string; currentEntryId?: number; requestId?: string } = {},
+): Promise<{ ok: boolean; detail: GateDetail }> {
+  const params = new URLSearchParams()
+  if (options.currentModule) params.set('current_module', options.currentModule)
+  if (options.currentEntryId !== undefined) params.set('current_entry_id', String(options.currentEntryId))
+  if (options.requestId) params.set('request_id', options.requestId)
+  const query = params.toString()
+  return fetchJson(`${API}/${batchNo}/gate${query ? `?${query}` : ''}`)
+}
+
+export async function fetchAdvanceRequest(
+  requestId: string,
+): Promise<{
+  ok: boolean
+  request: AdvanceRequestRecord
+  entry: Record<string, any> | null
+  evidence_review: Record<string, any>[]
+}> {
+  return fetchJson(`${API}/requests/${requestId}`)
+}
+
+export async function fetchBatchRequests(
+  batchNo: string,
+  status?: string,
+): Promise<{ ok: boolean; items: AdvanceRequestRecord[] }> {
+  const query = status ? `?status=${status}` : ''
+  return fetchJson(`${API}/${batchNo}/requests${query}`)
+}
+
+export async function fetchAttributionLedger(
+  batchNo?: string,
+): Promise<{ ok: boolean; items: AttributionResult[]; linked: number; pending: number }> {
+  const query = batchNo ? `?batch_no=${encodeURIComponent(batchNo)}` : ''
+  return fetchJson(`/api/testing/attribution${query}`)
+}
+
+export async function reassignReportAttribution(
+  reportId: number,
+  batchNo: string,
+  operator = '品控',
+  reason = '更正报告归属',
+): Promise<{ ok: boolean; message: string; entry: Record<string, any>; attribution: AttributionResult }> {
+  const params = new URLSearchParams({ batch_no: batchNo, operator, reason })
+  const response = await request(
+    `/api/testing/${reportId}/attribution?${params.toString()}`,
+    { method: 'POST' },
+  )
+  return response.json()
 }
 
 export async function checkWeightConservation(batchNo: string): Promise<{

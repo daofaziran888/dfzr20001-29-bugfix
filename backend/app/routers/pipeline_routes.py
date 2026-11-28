@@ -3,8 +3,7 @@ from __future__ import annotations
 
 from typing import Any
 
-from fastapi import APIRouter, HTTPException, Query
-from fastapi.responses import JSONResponse
+from fastapi import APIRouter, Body, HTTPException, Query
 
 from app.services.pipeline import pipeline
 
@@ -26,33 +25,83 @@ def advance_batch(
     current_module: str = Query(...),
     current_entry_id: int = Query(...),
     request_id: str = Query(default=""),
-    values: dict[str, Any] | None = None,
+    gate_receipt_id: str = Query(default=""),
+    values: dict[str, Any] | None = Body(default=None),
 ) -> dict[str, Any]:
     """将指定批次从当前工序推进到下一道工序。"""
-    import json
-    from fastapi import Body, Request
-    try:
-        from fastapi import Body
-    except:
-        pass
-
-    return _advance_impl(batch_no, current_module, current_entry_id, request_id, values)
+    return _advance_impl(batch_no, current_module, current_entry_id, request_id,
+                         values, gate_receipt_id)
 
 
 def _advance_impl(batch_no: str, current_module: str, current_entry_id: int,
-                  request_id: str, values: dict[str, Any] | None) -> dict[str, Any]:
+                  request_id: str, values: dict[str, Any] | None,
+                  gate_receipt_id: str = "") -> dict[str, Any]:
     entry, message = pipeline.advance_batch(
-        current_module, current_entry_id, batch_no, request_id, values)
+        current_module, current_entry_id, batch_no, request_id, values,
+        gate_receipt_id=gate_receipt_id)
     if entry is None:
         raise HTTPException(status_code=400, detail=message)
-    return {"ok": True, "message": message, "entry": entry}
+    return {"ok": True, "message": message, "entry": entry,
+            "gate_receipt_id": entry.get("签收依据回执", ""),
+            "evidence": entry.get("签收依据", [])}
 
 
 @router.get("/{batch_no}/gate")
-def check_gate(batch_no: str) -> dict[str, Any]:
-    """获取批次门禁检查结论。"""
-    detail = pipeline.get_gate_detail(batch_no)
+def check_gate(
+    batch_no: str,
+    current_module: str = Query(default=""),
+    current_entry_id: int | None = Query(default=None),
+    request_id: str = Query(default=""),
+) -> dict[str, Any]:
+    """获取批次门禁检查结论，并签发记录本次签收依据的回执。"""
+    detail = pipeline.gate_check_with_receipt(
+        batch_no, current_module=current_module,
+        current_entry_id=current_entry_id, request_id=request_id)
     return {"ok": detail["passed"], "detail": detail}
+
+
+@router.get("/{batch_no}/requests")
+def list_requests(batch_no: str, status: str | None = Query(default=None)) -> dict[str, Any]:
+    """回查该批次的推进请求（含在途、失败、成功）。"""
+    from app.store import store as _store
+    return {"ok": True, "items": _store.list_requests(batch_no=batch_no, status=status)}
+
+
+@router.get("/{batch_no}/gate-receipts")
+def list_gate_receipts(batch_no: str) -> dict[str, Any]:
+    """回查该批次签发过的门禁回执及其签收依据。"""
+    from app.store import store as _store
+    return {"ok": True, "items": _store.list_receipts(batch_no=batch_no)}
+
+
+@router.get("/requests/{request_id}")
+def get_request(request_id: str) -> dict[str, Any]:
+    """回查单次推进请求：办成没有、用了哪份签收依据、草稿落在哪。"""
+    from app.services.testing import TestingService
+    from app.store import store as _store
+    record = _store.get_request(request_id)
+    if record is None:
+        raise HTTPException(status_code=404, detail=f"请求 {request_id} 不存在")
+    entry = None
+    if record.get("entry_id") and record.get("entry_module"):
+        entry = _store.find(record["entry_module"], int(record["entry_id"]))
+
+    # 回查期间这份签收依据是否被改批
+    testing = TestingService()
+    evidence_review = []
+    for item in record.get("evidence", []):
+        row = _store.find("testing", int(item.get("report_id", 0)))
+        if row is None:
+            evidence_review.append({**item, "当前归属": None, "改批": True})
+            continue
+        attribution = testing.attribution_of(row)
+        evidence_review.append({
+            **item,
+            "当前归属": attribution["批次号"],
+            "当前归属状态": attribution["归属状态"],
+            "改批": attribution["批次号"] != item.get("batch_no"),
+        })
+    return {"ok": True, "request": record, "entry": entry, "evidence_review": evidence_review}
 
 
 @router.get("/{batch_no}/weight-conservation")

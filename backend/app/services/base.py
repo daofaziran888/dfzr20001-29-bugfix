@@ -10,6 +10,12 @@ from typing import Any
 
 from app.store import store
 
+# 建立批次血缘的工序模块：登记时带批次号即并入该批次血缘。
+BATCH_LINEAGE_MODULES = (
+    "picking", "withering", "fixing", "rolling", "fermentation", "drying",
+    "grading", "blending", "packing", "trace_code", "shipment",
+)
+
 
 class BaseModuleService:
     MODULE = ""
@@ -83,6 +89,11 @@ class BaseModuleService:
         entry["abnormal"] = False
         entry["frozen"] = False
         rows.append(entry)
+
+        # 登记即进入批次血缘：后续检测报告按批次核对归属、工序推进都要能查到本批记录
+        batch_no = str(entry.get("批次号") or "").strip()
+        if batch_no and self.MODULE in BATCH_LINEAGE_MODULES:
+            store.register_lineage(batch_no, self.MODULE, int(entry["id"]))
 
         store.log_event(self.MODULE, entry["id"], "create", {"module": self.MODULE})
         return entry, []

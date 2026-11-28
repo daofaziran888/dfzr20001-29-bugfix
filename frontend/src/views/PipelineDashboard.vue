@@ -2,7 +2,7 @@
   <div class="pipeline-dashboard">
     <header class="view-header">
       <h2>工序推进看板</h2>
-      <p>管理批次血缘链，推进制茶工序，查看门禁状态</p>
+      <p>管理批次血缘链，推进制茶工序；每次推进都会写明用了哪份签收依据</p>
     </header>
 
     <div class="dashboard-grid">
@@ -33,13 +33,25 @@
           <input v-model.number="currentEntryId" type="number" placeholder="输入记录ID" />
         </div>
         <div class="button-group">
-          <button class="btn primary" @click="doAdvance" :disabled="advancing">
+          <button class="btn primary" data-testid="advance" @click="doAdvance" :disabled="advancing">
             {{ advancing ? '推进中…' : '推进工序' }}
           </button>
-          <button class="btn" @click="doCheckGate">门禁检查</button>
-          <button class="btn" @click="doTrace">查看追溯链</button>
+          <button class="btn" data-testid="check-gate" @click="doCheckGate">门禁检查</button>
+          <button class="btn" data-testid="show-trace" @click="doTrace">查看追溯链</button>
+          <button class="btn" data-testid="replay-request" @click="doReplayRequest" :disabled="!requestIdToReplay">
+            回查在途请求
+          </button>
         </div>
-        <div v-if="advanceMsg" class="result-msg" :class="advanceOk ? 'success' : 'error'">
+        <div class="form-group">
+          <label>推进请求号（可留空自动生成；重提时填原请求号）</label>
+          <input v-model="requestId" data-testid="request-id" placeholder="如 REQ-LOST-A" />
+        </div>
+        <div class="form-group">
+          <label>签收依据回执（门禁检查后自动带入；恢复在途请求时保留原回执）</label>
+          <input v-model="gateReceiptId" data-testid="gate-receipt-id" placeholder="如 GATE-000001" />
+        </div>
+        <div v-if="advanceMsg" class="result-msg" :class="advanceOk ? 'success' : 'error'"
+          data-testid="advance-result">
           {{ advanceMsg }}
         </div>
       </div>
@@ -51,10 +63,11 @@
           <div class="gate-card">
             <div class="gate-label">检测报告</div>
             <div class="gate-value">
-              已签收 {{ gateDetail.testing_checks.confirmed }} / {{ gateDetail.testing_checks.total }}
+              本批可用 {{ gateDetail.testing_checks.eligible }} / 已签收 {{ gateDetail.testing_checks.confirmed }}
+              / 全部 {{ gateDetail.testing_checks.total }}
             </div>
-            <div class="gate-icon" :class="gateDetail.testing_checks.confirmed > 0 ? 'pass' : 'fail'">
-              {{ gateDetail.testing_checks.confirmed > 0 ? '✓' : '✗' }}
+            <div class="gate-icon" :class="gateDetail.testing_checks.eligible > 0 ? 'pass' : 'fail'">
+              {{ gateDetail.testing_checks.eligible > 0 ? '✓' : '✗' }}
             </div>
           </div>
           <div class="gate-card">
@@ -71,6 +84,54 @@
               {{ gateDetail.passed ? '通过' : '不通过' }}
             </strong>
             <div v-if="gateDetail.message" class="gate-reason">{{ gateDetail.message }}</div>
+            <div v-if="gateDetail.receipt_id" class="gate-receipt" data-testid="gate-receipt">
+              回执：{{ gateDetail.receipt_id }}
+            </div>
+          </div>
+
+          <div class="evidence-block" data-testid="gate-evidence">
+            <h4>本次签收依据</h4>
+            <p v-if="!gateDetail.evidence.length" class="muted">
+              没有明确归属本批的已签收报告，不能借其他批次的报告。
+            </p>
+            <table v-else class="evidence-table">
+              <thead>
+                <tr><th>报告编号</th><th>检测机构</th><th>签发日期</th><th>归属批次</th><th>状态</th></tr>
+              </thead>
+              <tbody>
+                <tr v-for="item in gateDetail.evidence" :key="item.report_id"
+                  :data-testid="`evidence-${item.报告编号}`">
+                  <td>{{ item.报告编号 }}</td>
+                  <td>{{ item.检测机构 }}</td>
+                  <td>{{ item.签发日期 }}</td>
+                  <td>{{ item.batch_no }}</td>
+                  <td>{{ item.status }}</td>
+                </tr>
+              </tbody>
+            </table>
+          </div>
+
+          <div v-if="gateDetail.pending_attribution.length" class="pending-block"
+            data-testid="pending-attribution">
+            <h4>待关联历史报告（{{ gateDetail.pending_attribution.length }}）</h4>
+            <div v-for="item in gateDetail.pending_attribution" :key="item.report_id" class="pending-item">
+              <div>
+                <strong>{{ item.报告编号 }}</strong>
+                <span class="muted"> · {{ item.检测机构 }} · 已签收（签收事实保留）</span>
+              </div>
+              <div class="muted">{{ item.原因 }}</div>
+              <div class="pending-actions">
+                <input v-model="reassignBatch[item.report_id]" placeholder="更正归属批次号" />
+                <button class="btn" @click="doReassign(item)">更正归属</button>
+              </div>
+            </div>
+          </div>
+
+          <div v-if="gateDetail.excluded_reports.length" class="excluded-block">
+            <h4>不提供本批资格的已签收报告</h4>
+            <div v-for="item in gateDetail.excluded_reports" :key="item.report_id" class="muted">
+              {{ item.报告编号 }} · 归属 {{ item.批次号 || '待关联' }}
+            </div>
           </div>
         </div>
         <div v-else class="gate-empty">
@@ -103,11 +164,42 @@
         </div>
       </div>
 
+      <!-- 推进请求回查 -->
+      <div class="panel request-panel" v-if="requestRecord" data-testid="request-record">
+        <h3>推进请求回查：{{ requestRecord.request_id }}</h3>
+        <dl class="request-detail">
+          <dt>请求状态</dt>
+          <dd :class="requestRecord.status === 'succeeded' ? 'pass' : 'fail'">
+            {{ requestStatusText(requestRecord.status) }}
+          </dd>
+          <dt>结论</dt>
+          <dd>{{ requestRecord.message }}</dd>
+          <dt>签收依据</dt>
+          <dd>
+            <span v-if="!requestRecord.evidence.length" class="muted">无</span>
+            <span v-for="item in requestRecord.evidence_review || requestRecord.evidence" :key="item.report_id"
+              class="evidence-chip" :class="{ stale: item.改批 }">
+              {{ item.报告编号 }} → 归属 {{ item.batch_no }}
+              <template v-if="item.改批">（现已改批为 {{ item.当前归属 || '待关联' }}）</template>
+            </span>
+          </dd>
+          <dt>草稿</dt>
+          <dd>
+            <template v-if="requestEntry">
+              {{ requestRecord.entry_module }}#{{ requestRecord.entry_id }} · {{ requestEntry['登记编号'] }} ·
+              当时出处：{{ evidenceText(requestEntry['签收依据']) }}
+            </template>
+            <span v-else class="muted">尚未生成草稿</span>
+          </dd>
+        </dl>
+      </div>
+
       <!-- 追溯链展示 -->
       <div class="panel trace-panel" v-if="traceData">
         <h3>批次 {{ traceData.batch_no }} 追溯链 ({{ traceData.chain_length }} 步)</h3>
         <div class="trace-chain">
-          <div v-for="(node, idx) in traceData.chain" :key="idx" class="trace-node">
+          <div v-for="(node, idx) in traceData.chain" :key="idx" class="trace-node"
+            :data-testid="`trace-node-${node.module}`">
             <div class="node-header">
               <span class="node-index">{{ idx + 1 }}</span>
               <span class="node-module">{{ getModuleName(node.module) }}</span>
@@ -116,11 +208,15 @@
               </span>
             </div>
             <div class="node-detail" v-if="node.data">
-              ID: {{ node.entry_id }} | 
-              编号: {{ node.data['登记编号'] }} | 
+              ID: {{ node.entry_id }} |
+              编号: {{ node.data['登记编号'] }} |
               <span v-if="node.data['鲜叶重量']">重量: {{ node.data['鲜叶重量'] }}kg</span>
               <span v-if="node.data['产出重量']">产出: {{ node.data['产出重量'] }}kg</span>
               <span v-if="node.data['损耗率']">损耗: {{ node.data['损耗率'] }}%</span>
+              <span v-if="node.data['签收依据']" class="node-evidence"
+                data-testid="node-evidence">
+                签收依据: {{ evidenceText(node.data['签收依据']) }}
+              </span>
             </div>
           </div>
           <div v-if="traceData.frozen_count > 0" class="frozen-banner">
@@ -151,8 +247,11 @@ import {
   advanceBatch,
   checkGate,
   checkWeightConservation,
+  fetchAdvanceRequest,
   fetchTraceChain,
+  reassignReportAttribution,
 } from '@/api/pipeline-client'
+import type { AdvanceRequestRecord, GateDetail } from '@/api/pipeline-client'
 
 const batchNo = ref('')
 const currentModule = ref('picking')
@@ -160,9 +259,15 @@ const currentEntryId = ref(0)
 const advancing = ref(false)
 const advanceMsg = ref('')
 const advanceOk = ref(false)
-const gateDetail = ref<any>(null)
+const gateDetail = ref<GateDetail | null>(null)
 const weightData = ref<any>(null)
 const traceData = ref<any>(null)
+const requestId = ref('')
+const gateReceiptId = ref('')
+const requestIdToReplay = ref('')
+const requestRecord = ref<(AdvanceRequestRecord & { evidence_review?: any[] }) | null>(null)
+const requestEntry = ref<any>(null)
+const reassignBatch = ref<Record<number, string>>({})
 
 const flowSteps = [
   { key: 'picking', name: '鲜叶采摘' },
@@ -191,20 +296,42 @@ function getModuleName(key: string): string {
   return moduleNames[key] || key
 }
 
+function evidenceText(evidence: any): string {
+  const items = Array.isArray(evidence) ? evidence : []
+  if (!items.length) return '无'
+  return items.map((item: any) => `${item.报告编号 || item.report_id}（归属 ${item.batch_no || '—'}）`).join('、')
+}
+
+function requestStatusText(status: string): string {
+  if (status === 'succeeded') return '已办成'
+  if (status === 'failed') return '未办成'
+  return '在途'
+}
+
 async function doAdvance() {
   advancing.value = true
   advanceMsg.value = ''
   try {
-    const reqId = `advance-${Date.now()}`
-    const result = await advanceBatch(batchNo.value, currentModule.value, currentEntryId.value, reqId)
+    const reqId = requestId.value.trim() || `advance-${Date.now()}`
+    requestId.value = reqId
+    const result = await advanceBatch(
+      batchNo.value,
+      currentModule.value,
+      currentEntryId.value,
+      reqId,
+      gateReceiptId.value.trim() || undefined,
+    )
     advanceOk.value = result.ok
     advanceMsg.value = result.message
     if (result.ok && result.entry) {
       advanceMsg.value += ` (新记录ID: ${result.entry.id})`
+      if (result.gate_receipt_id) gateReceiptId.value = result.gate_receipt_id
+      requestIdToReplay.value = reqId
     }
   } catch (err: any) {
     advanceOk.value = false
     advanceMsg.value = err.message || '推进失败'
+    requestIdToReplay.value = requestId.value.trim()
   } finally {
     advancing.value = false
   }
@@ -212,10 +339,50 @@ async function doAdvance() {
 
 async function doCheckGate() {
   try {
-    const result = await checkGate(batchNo.value)
+    const reqId = requestId.value.trim()
+    const result = await checkGate(batchNo.value, {
+      currentModule: currentModule.value,
+      currentEntryId: currentEntryId.value,
+      requestId: reqId || undefined,
+    })
     gateDetail.value = result.detail
+    if (result.detail.receipt_id) gateReceiptId.value = result.detail.receipt_id
+    if (reqId) requestIdToReplay.value = reqId
   } catch (err: any) {
-    gateDetail.value = { passed: false, message: err.message }
+    gateDetail.value = null
+    advanceMsg.value = err.message || '门禁检查失败'
+  }
+}
+
+async function doReplayRequest() {
+  const reqId = requestId.value.trim() || requestIdToReplay.value
+  if (!reqId) return
+  try {
+    const result = await fetchAdvanceRequest(reqId)
+    requestRecord.value = { ...result.request, evidence_review: result.evidence_review }
+    requestEntry.value = result.entry
+  } catch (err: any) {
+    requestRecord.value = null
+    requestEntry.value = null
+    advanceMsg.value = err.message || '请求回查失败'
+  }
+}
+
+async function doReassign(item: any) {
+  const target = (reassignBatch.value[item.report_id] || item.建议归属 || '').trim()
+  if (!target) {
+    advanceMsg.value = '请填写更正后的批次号'
+    advanceOk.value = false
+    return
+  }
+  try {
+    const result = await reassignReportAttribution(item.report_id, target)
+    advanceMsg.value = result.message
+    advanceOk.value = result.ok
+    await doCheckGate()
+  } catch (err: any) {
+    advanceMsg.value = err.message || '更正归属失败'
+    advanceOk.value = false
   }
 }
 
@@ -278,6 +445,12 @@ async function doTrace() {
   margin-bottom: 16px;
   padding-bottom: 8px;
   border-bottom: 1px solid #eee;
+}
+
+.panel h4 {
+  font-size: 13px;
+  color: #2c3e50;
+  margin: 12px 0 6px;
 }
 
 .form-group {
@@ -416,10 +589,64 @@ async function doTrace() {
   color: #7f8c8d;
 }
 
+.gate-receipt {
+  margin-top: 6px;
+  font-size: 12px;
+  color: #1f6feb;
+}
+
 .gate-empty {
   text-align: center;
   color: #bdc3c7;
   padding: 24px;
+}
+
+.evidence-block,
+.pending-block,
+.excluded-block {
+  margin-top: 12px;
+  padding: 10px 12px;
+  background: #f8fafc;
+  border-radius: 6px;
+  border-left: 3px solid #3498db;
+}
+
+.evidence-table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 12px;
+}
+
+.evidence-table th,
+.evidence-table td {
+  border: 1px solid #e5e7eb;
+  padding: 4px 6px;
+  text-align: left;
+}
+
+.muted {
+  color: #7f8c8d;
+  font-size: 12px;
+}
+
+.pending-item {
+  font-size: 12px;
+  padding: 6px 0;
+  border-bottom: 1px dashed #e5e7eb;
+}
+
+.pending-actions {
+  display: flex;
+  gap: 6px;
+  margin-top: 4px;
+}
+
+.pending-actions input {
+  flex: 1;
+  padding: 4px 8px;
+  border: 1px solid #ddd;
+  border-radius: 4px;
+  font-size: 12px;
 }
 
 .weight-stats {
@@ -451,6 +678,43 @@ async function doTrace() {
 
 .stat-value.pass { color: #27ae60; }
 .stat-value.fail { color: #e74c3c; }
+
+.request-panel {
+  grid-column: 1 / -1;
+}
+
+.request-detail {
+  display: grid;
+  grid-template-columns: 120px 1fr;
+  gap: 6px 12px;
+  font-size: 13px;
+}
+
+.request-detail dt {
+  color: #7f8c8d;
+}
+
+.request-detail dd {
+  margin: 0;
+}
+
+.request-detail dd.pass { color: #27ae60; }
+.request-detail dd.fail { color: #e74c3c; }
+
+.evidence-chip {
+  display: inline-block;
+  margin: 0 6px 4px 0;
+  padding: 2px 8px;
+  border-radius: 10px;
+  background: #e8f5e9;
+  color: #1b5e20;
+  font-size: 12px;
+}
+
+.evidence-chip.stale {
+  background: #fdecea;
+  color: #b71c1c;
+}
 
 .trace-panel {
   grid-column: 1 / -1;
@@ -512,6 +776,12 @@ async function doTrace() {
 .node-detail {
   font-size: 12px;
   color: #7f8c8d;
+}
+
+.node-evidence {
+  display: block;
+  margin-top: 4px;
+  color: #1b5e20;
 }
 
 .frozen-banner {

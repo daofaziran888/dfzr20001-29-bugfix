@@ -51,10 +51,11 @@ class TraceCodeService(BaseModuleService):
     def on_confirm(self, entry: dict[str, Any], action: str) -> tuple[bool, str | None]:
         """激活码段时检查所有前置门禁条件。"""
         if action == "激活码段":
-            # 检查检测报告
+            batch_no = entry.get("批次号", "")
+            # 检查检测报告：只认明确归属本批的已签收报告，不跨批借用
             testing_svc = self._get_service("testing")
-            if not testing_svc.has_valid_report():
-                return False, "缺少已签收的检测报告，不允许激活溯源码段"
+            if not testing_svc.has_valid_report(batch_no):
+                return False, "缺少明确归属本批已签收的检测报告，不允许激活溯源码段"
 
             # 检查认证资质
             from app.services.certification import CertificationService
@@ -63,7 +64,6 @@ class TraceCodeService(BaseModuleService):
                 return False, "缺少有效期内的认证资质证书，不允许激活溯源码段"
 
             # 检查拼配确认
-            batch_no = entry.get("批次号", "")
             if batch_no:
                 lineage = store.get_batch_lineage_nodes(batch_no)
                 has_blending = any(n["module"] == "blending" for n in lineage)

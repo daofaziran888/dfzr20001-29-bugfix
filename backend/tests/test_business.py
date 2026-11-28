@@ -79,6 +79,13 @@ class TestFullProcessChain(unittest.TestCase):
         for r in store.rows("certification"):
             r["status"] = "已确认"
             r["有效期至"] = "2027-12-31"
+        # 解除前序用例可能留下的冻结标记
+        store._frozen.clear()
+        for mod in store.module_names():
+            for row in store.rows(mod):
+                if row.get("frozen"):
+                    row["frozen"] = False
+                    row.pop("freeze_reason", None)
 
     def test_advance_from_picking_to_multiple_steps(self):
         """采摘推进到萎凋，再推进到杀青，验证下游引用上游。"""
@@ -94,8 +101,8 @@ class TestFullProcessChain(unittest.TestCase):
                 picked = row
                 break
         self.assertIsNotNone(picked, "需要至少一条已确认采摘记录")
-
-        # 推进到萎凋
+        # 检测报告必须明确归属本批才提供门禁资格
+        store.rows("testing")[0]["批次号"] = batch_no
         wither, msg1 = pipeline.advance_batch("picking", int(picked["id"]), batch_no,
                                               request_id=f"chain-1-{hash(self)}")
         self.assertIsNotNone(wither, msg1)
@@ -133,6 +140,7 @@ class TestFullProcessChain(unittest.TestCase):
                 picked = row
                 break
         self.assertIsNotNone(picked)
+        store.rows("testing")[0]["批次号"] = batch_no
 
         # 推进经过完整工序链到干燥：采摘→萎凋→杀青→揉捻→发酵→干燥
         full_chain = ["withering", "fixing", "rolling", "fermentation", "drying"]
@@ -444,6 +452,7 @@ class TestIdempotency(unittest.TestCase):
             break
 
         self.assertIsNotNone(picked, "需要至少一条采摘记录")
+        store.rows("testing")[0]["批次号"] = batch_no
 
         req_id = f"idem-{hash(self)}"
         e1, m1 = pipeline.advance_batch("picking", int(picked["id"]), batch_no,

@@ -12,7 +12,7 @@ from __future__ import annotations
 import copy
 from typing import Any
 
-from app.store import store
+from app.store import iso_now, store
 
 
 # 制茶工序顺序（下游模块按顺序消费上游产出）
@@ -78,13 +78,53 @@ class Pipeline:
 
     def advance_batch(self, current_module: str, current_entry_id: int,
                       batch_no: str, request_id: str = "",
-                      values: dict[str, Any] | None = None) -> tuple[dict[str, Any] | None, str]:
-        """将批次的工序状态推进到下一阶段。"""
-        # 幂等检查
+                      values: dict[str, Any] | None = None,
+                      *,
+                      gate_receipt_id: str = "") -> tuple[dict[str, Any] | None, str]:
+        """将批次的工序状态推进到下一阶段。
+
+        推进必须说明本次用的签收依据：
+        - 新请求先做门禁检查并签发回执；
+        - 重交同一 request_id 时复用原请求，不再生成第二条下游记录；
+        - 请求在途期间报告归属被更正时，恢复执行要重新核对，作废旧门禁结论。
+        """
+        request: dict[str, Any] | None = None
         if request_id:
-            cached = store.check_idempotent(request_id)
-            if cached:
-                return cached.get("entry"), f"幂等: {cached.get('message', '已执行')}"
+            request = store.get_request(request_id)
+            if request and request.get("status") == "succeeded":
+                entry_id = request.get("entry_id")
+                entry = store.find(request.get("entry_module", ""), entry_id) if entry_id else None
+                return entry, f"幂等: 请求 {request_id} 已执行，沿用本次签收依据：{self._evidence_summary(request.get('evidence', []))}"
+            if request is not None:
+                # 首次回应丢失：草稿可能已在服务端落库。先按请求号回查实际草稿，
+                # 查到就原样返回，绝不重复生成第二条下游记录。
+                existing = self._find_entry_by_request(request_id)
+                if existing is not None:
+                    module, entry = existing
+                    evidence = entry.get("签收依据", [])
+                    message = (f"幂等: 请求 {request_id} 已办成，草稿 {module}#{entry.get('id')} 保持当时出处；"
+                               f"本次签收依据：{self._evidence_summary(evidence)}")
+                    store.finish_request(
+                        request_id, "succeeded", message,
+                        entry_id=int(entry["id"]), entry_module=module,
+                        receipt_id=entry.get("签收依据回执", ""), evidence=evidence)
+                    return entry, message
+            if request is None:
+                request = store.begin_request(request_id, {
+                    "batch_no": batch_no,
+                    "current_module": current_module,
+                    "current_entry_id": current_entry_id,
+                })
+            else:
+                # 在途/失败请求重提：沿用首次请求的参数，回查期间被更正的报告归属
+                payload = request.get("payload", {})
+                current_module = payload.get("current_module", current_module)
+                current_entry_id = int(payload.get("current_entry_id", current_entry_id))
+                batch_no = payload.get("batch_no", batch_no)
+                if not gate_receipt_id and request.get("status") == "pending":
+                    # 首次回应丢失时，服务端可能已经签发过回执；按原请求重提要沿用它，
+                    # 但必须重新核对报告归属，不能直接拿旧的门禁通过结果写草稿。
+                    gate_receipt_id = request.get("receipt_id") or ""
 
         current_idx = self._order_index.get(current_module, -1)
         if current_idx < 0:
@@ -102,11 +142,6 @@ class Pipeline:
             reason = store.get_frozen_reason(current_module, current_entry_id)
             return None, f"记录 {current_entry_id} 已被冻结（原因：{reason}），不允许推进"
 
-        # 门禁检查
-        gate_ok, gate_msg = self.check_gate(batch_no)
-        if not gate_ok:
-            return None, f"门禁未通过：{gate_msg}"
-
         # 找到下一道工序
         next_idx = current_idx + 1
         if next_idx >= len(self._process_order):
@@ -114,6 +149,22 @@ class Pipeline:
 
         next_module = self._process_order[next_idx]
         next_name = PROCESS_NAMES.get(next_module, next_module)
+
+        # 门禁检查 + 签收依据回执
+        gate_ok, gate_msg, receipt, _gate_error = self._resolve_gate(
+            batch_no, gate_receipt_id, current_module, current_entry_id, request_id)
+        if not gate_ok:
+            if request_id:
+                store.finish_request(
+                    request_id, "failed", f"门禁未通过：{gate_msg}",
+                    receipt_id=receipt.get("receipt_id") if receipt else None,
+                    evidence=receipt.get("evidence", []) if receipt else [],
+                    error=gate_msg)
+            return None, f"门禁未通过：{gate_msg}"
+        evidence = receipt.get("evidence", [])
+        if request_id:
+            store.update_request(request_id, receipt_id=receipt.get("receipt_id", ""),
+                                 evidence=copy.deepcopy(evidence))
 
         # 计算产出：鲜叶重量（从采摘批次取）根据上游损耗逐级递减
         lineage_weight = self._compute_current_weight(current_module, current_entry, batch_no)
@@ -142,6 +193,11 @@ class Pipeline:
         new_entry["pending"] = True
         new_entry["abnormal"] = False
         new_entry["上游重量"] = lineage_weight
+        # 草稿里固化本次推进真实用过的签收依据，后续报告改批也不改写它
+        new_entry["签收依据"] = copy.deepcopy(evidence)
+        new_entry["签收依据回执"] = receipt.get("receipt_id", "")
+        # 记录发起本次推进的请求号，首次回应丢失后可按原请求回查实际草稿
+        new_entry["推进请求"] = request_id
         if loss_pct is not None:
             new_entry["损耗率"] = loss_pct
         next_rows.append(new_entry)
@@ -150,18 +206,259 @@ class Pipeline:
         store.register_lineage(batch_no, next_module, new_id)
         store.log_event(current_module, current_entry_id, "advance",
                         {"batch_no": batch_no, "next_module": next_module, "next_id": new_id,
-                         "weight": lineage_weight})
+                         "weight": lineage_weight, "receipt_id": receipt.get("receipt_id", ""),
+                         "evidence": evidence})
 
-        result = {
-            "entry": new_entry,
-            "message": f"批次 {batch_no} 已从 {PROCESS_NAMES.get(current_module)} 推进到 {next_name}，产出重量 {lineage_weight}kg",
-        }
+        summary = self._evidence_summary(evidence)
+        message = (f"批次 {batch_no} 已从 {PROCESS_NAMES.get(current_module)} 推进到 {next_name}，"
+                   f"产出重量 {lineage_weight}kg；本次签收依据：{summary}")
         if request_id:
             store.record_idempotent(request_id, {
                 "entry": dict(new_entry),
-                "message": result["message"],
+                "message": message,
             })
-        return new_entry, result["message"]
+            store.finish_request(
+                request_id, "succeeded", message,
+                entry_id=new_id, entry_module=next_module,
+                receipt_id=receipt.get("receipt_id", ""), evidence=evidence)
+        return new_entry, message
+
+    # ── 门禁回执 ──
+
+    def _find_entry_by_request(self, request_id: str) -> tuple[str, dict[str, Any]] | None:
+        """按请求号回查已经生成的下游草稿（首次回应丢失时用）。"""
+        record = store.get_request(request_id) or {}
+        expected_batch = str(record.get("payload", {}).get("batch_no", ""))
+        for module in self._process_order:
+            for row in store.rows(module):
+                if row.get("推进请求") != request_id:
+                    continue
+                if expected_batch and str(row.get("批次号", "")) != expected_batch:
+                    continue
+                return module, row
+        return None
+
+    @staticmethod
+    def _evidence_summary(evidence: list[dict[str, Any]]) -> str:
+        if not evidence:
+            return "无"
+        parts = []
+        for item in evidence:
+            label = item.get("报告编号") or f"报告#{item.get('report_id', '')}"
+            org = item.get("检测机构", "")
+            parts.append(f"{label}（{org}，归属 {item.get('batch_no', '')}）" if org else label)
+        return "、".join(parts)
+
+    def _attribution_snapshot(self, evidence: list[dict[str, Any]]) -> dict[int, str]:
+        """把回执里用到的报告，映射到它们现在的批次归属。"""
+        from app.services.testing import TestingService
+
+        testing = TestingService()
+        snapshot: dict[int, str] = {}
+        for item in evidence:
+            report_id = int(item.get("report_id", 0))
+            row = store.find("testing", report_id)
+            if row is None:
+                snapshot[report_id] = ""
+            else:
+                snapshot[report_id] = TestingService.normalize_batch(row.get("批次号"))
+        return snapshot
+
+    def _resolve_gate(self, batch_no: str, gate_receipt_id: str,
+                      current_module: str, current_entry_id: int,
+                      request_id: str) -> tuple[bool, str, dict[str, Any] | None, str]:
+        """取得本次可用的门禁回执；必要时重新核对签收依据。"""
+        if gate_receipt_id:
+            receipt = store.get_receipt(gate_receipt_id)
+            if receipt is None:
+                return False, f"签收依据回执 {gate_receipt_id} 不存在", None, "回执不存在"
+            if receipt.get("batch_no") != batch_no:
+                return False, (f"签收依据回执 {gate_receipt_id} 对应批次 {receipt.get('batch_no')}，"
+                               f"不能用于批次 {batch_no}"), receipt, "回执跨批"
+            if not receipt.get("passed"):
+                return False, receipt.get("message", "该回执的门禁结论为不通过"), receipt, "回执未通过"
+            if not receipt.get("evidence"):
+                return False, ("签收依据回执没有记录任何检测报告，"
+                               "无法说明本次推进用了哪份签收依据"), receipt, "回执缺少依据"
+            # 回执签发后报告归属可能已被更正：重新核对，不拿旧的通过结果继续
+            current = self._attribution_snapshot(receipt.get("evidence", []))
+            stale = []
+            for item in receipt.get("evidence", []):
+                report_id = int(item.get("report_id", 0))
+                if current.get(report_id, "") != item.get("batch_no"):
+                    stale.append(item.get("报告编号") or f"报告#{report_id}")
+            if stale:
+                return False, (f"签收依据已失效：报告 {'、'.join(stale)} 已改批，批次归属不再指向 {batch_no}，"
+                               f"不能沿用原门禁通过结果，请重新执行门禁检查"), receipt, "签收依据已改批"
+            # 报告不能停在已撤回/未签收
+            for item in receipt.get("evidence", []):
+                row = store.find("testing", int(item.get("report_id", 0)))
+                if row is None or row.get("status") != "已确认":
+                    return False, (f"签收依据已失效：报告 {item.get('报告编号', item.get('report_id'))} "
+                                   f"不再是已签收状态"), receipt, "签收依据已失效"
+            receipt["last_used_at"] = iso_now()
+            receipt["last_request_id"] = request_id
+            store.touch_receipt(receipt["receipt_id"], request_id)
+            return True, receipt.get("message", "门禁通过"), receipt, ""
+
+        # 没带旧回执：重新签发一张，并绑定当前请求
+        ok, msg, receipt = self.issue_gate_receipt(
+            batch_no, current_module=current_module,
+            current_entry_id=current_entry_id, request_id=request_id)
+        return ok, msg, receipt, "" if ok else msg
+
+    def issue_gate_receipt(self, batch_no: str, *, current_module: str = "",
+                           current_entry_id: int | None = None,
+                           request_id: str = "") -> tuple[bool, str, dict[str, Any]]:
+        """执行门禁检查并签发回执，回执里写明本次依据的每一份签收报告。"""
+        ok, msg, evidence = self._check_gate_with_evidence(batch_no)
+        receipt = {
+            "receipt_id": store.next_receipt_id(),
+            "batch_no": batch_no,
+            "passed": ok,
+            "message": msg,
+            "evidence": evidence,
+            "current_module": current_module,
+            "current_entry_id": current_entry_id,
+            "request_id": request_id,
+            "issued_at": iso_now(),
+            "last_used_at": None,
+            "last_request_id": None,
+        }
+        if request_id:
+            request = store.get_request(request_id)
+            if request:
+                receipt["request_payload"] = request.get("payload", {})
+                store.begin_request(request_id, request.get("payload", {}))
+                store.update_request(request_id, receipt_id=receipt["receipt_id"],
+                                     evidence=copy.deepcopy(evidence))
+        store.save_receipt(receipt)
+        store.log_event("testing", 0, "门禁回执", {
+            "receipt_id": receipt["receipt_id"],
+            "batch_no": batch_no,
+            "passed": ok,
+            "evidence": evidence,
+        })
+        return ok, msg, receipt
+
+    def _check_gate_with_evidence(self, batch_no: str) -> tuple[bool, str, list[dict[str, Any]]]:
+        """门禁检查：返回结论与本次用到的签收依据。"""
+        from app.services.testing import TestingService
+
+        failures: list[str] = []
+        evidence: list[dict[str, Any]] = []
+
+        # 检测报告门禁：只有明确归属本批的已签收报告才提供资格
+        testing = TestingService()
+        reports = testing.reports_for_batch(batch_no)
+        if reports["eligible"]:
+            evidence = reports["evidence"]
+        else:
+            if not reports["confirmed"]:
+                failures.append("缺少已签收的检测报告")
+            else:
+                parts = [f"没有明确归属批次 {batch_no} 的已签收检测报告"]
+                if reports["excluded_reports"]:
+                    others = "、".join(
+                        f"{item['报告编号']}（归属 {item['批次号'] or '待关联'}）"
+                        for item in reports["excluded_reports"]
+                    )
+                    parts.append(f"现有已签收报告 {others} 不能跨批借用")
+                if reports["pending_attribution"]:
+                    pending = "、".join(
+                        item["报告编号"] for item in reports["pending_attribution"]
+                    )
+                    parts.append(f"另有待关联报告 {pending} 需品控核对归属")
+                failures.append("；".join(parts))
+
+        # 认证资质门禁：必须存在有效期内的已确认资质证书
+        all_certification = store.rows("certification")
+        valid_cert = [r for r in all_certification if r.get("status") == "已确认"]
+        if not valid_cert:
+            failures.append("缺少已确认的认证资质证书")
+
+        # 检查是否有已确认的拼配配方（在溯源码激活前需要）
+        lineage = store.get_batch_lineage_nodes(batch_no)
+        if any(n["module"] == "blending" for n in lineage):
+            for n in lineage:
+                if n["module"] == "blending":
+                    blend = store.find("blending", n["entry_id"])
+                    if blend and blend.get("status") != "已确认":
+                        failures.append(f"拼配配方 {n['entry_id']} 未确认为已确认")
+
+        if failures:
+            return False, "；".join(failures), evidence
+        return True, "门禁通过", evidence
+
+    def check_gate(self, batch_no: str) -> tuple[bool, str]:
+        """检查批次所有前置条件是否满足（检测报告签收、认证资质有效）。"""
+        ok, msg, _ = self._check_gate_with_evidence(batch_no)
+        return ok, msg
+
+    def gate_check_with_receipt(self, batch_no: str, *, current_module: str = "",
+                                current_entry_id: int | None = None,
+                                request_id: str = "") -> dict[str, Any]:
+        """看板/推进前查看门禁：返回详细结论、本次签收依据与回执号。"""
+        detail = self.get_gate_detail(batch_no)
+        receipt = {
+            "receipt_id": store.next_receipt_id(),
+            "batch_no": batch_no,
+            "passed": detail["passed"],
+            "message": detail["message"],
+            "evidence": copy.deepcopy(detail["evidence"]),
+            "current_module": current_module,
+            "current_entry_id": current_entry_id,
+            "request_id": request_id,
+            "issued_at": iso_now(),
+            "last_used_at": None,
+            "last_request_id": None,
+        }
+        if request_id:
+            payload = {
+                "batch_no": batch_no,
+                "current_module": current_module,
+                "current_entry_id": current_entry_id,
+            }
+            existing = store.get_request(request_id)
+            store.begin_request(request_id, payload)
+            # 已办成的请求保留原签收依据，避免看板复查把历史出处覆盖掉
+            if existing is None or existing.get("status") != "succeeded":
+                store.update_request(request_id, receipt_id=receipt["receipt_id"],
+                                     evidence=copy.deepcopy(detail["evidence"]))
+            receipt["request_payload"] = payload
+        store.save_receipt(receipt)
+        detail["receipt_id"] = receipt["receipt_id"]
+        detail["receipt"] = receipt
+        return detail
+
+    def get_gate_detail(self, batch_no: str) -> dict[str, Any]:
+        """获取批次门禁的详细检查结果（检查本身不签发回执）。"""
+        ok, msg, evidence = self._check_gate_with_evidence(batch_no)
+        all_testing = store.rows("testing")
+
+        from app.services.testing import TestingService
+        reports = TestingService().reports_for_batch(batch_no)
+
+        return {
+            "batch_no": batch_no,
+            "passed": ok,
+            "message": msg,
+            "testing_checks": {
+                "total": len(all_testing),
+                "confirmed": len(reports["confirmed"]),
+                "eligible": len(reports["eligible"]),
+                "pending_attribution": len(reports["pending_attribution"]),
+                "excluded": len(reports["excluded_reports"]),
+            },
+            "evidence": evidence,
+            "evidence_summary": self._evidence_summary(evidence),
+            "pending_attribution": reports["pending_attribution"],
+            "excluded_reports": reports["excluded_reports"],
+            "certification_checks": {
+                "total": len(store.rows("certification")),
+                "confirmed": len([r for r in store.rows("certification") if r.get("status") == "已确认"]),
+            },
+        }
 
     def _compute_current_weight(self, current_module: str, current_entry: dict[str, Any],
                                 batch_no: str) -> float:
@@ -209,61 +506,6 @@ class Pipeline:
         if module == "grading":
             return store.parse_weight(values.get("碎末比例", 0))
         return None
-
-    # ── 门禁校验 ──
-
-    def check_gate(self, batch_no: str) -> tuple[bool, str]:
-        """检查批次所有前置条件是否满足（检测报告签收、认证资质有效）。"""
-        failures = []
-
-        # 检测报告门禁：必须存在已确认的检测报告
-        all_testing = store.rows("testing")
-        confirmed_test = [r for r in all_testing if r.get("status") == "已确认"]
-        if not confirmed_test:
-            failures.append("缺少已签收的检测报告")
-
-        # 认证资质门禁：必须存在有效期内的已确认资质证书
-        all_certification = store.rows("certification")
-        valid_cert = [
-            r for r in all_certification
-            if r.get("status") == "已确认"
-        ]
-        if not valid_cert:
-            failures.append("缺少已确认的认证资质证书")
-
-        # 检查是否有已确认的拼配配方（在溯源码激活前需要）
-        lineage = store.get_batch_lineage_nodes(batch_no)
-        if any(n["module"] == "blending" for n in lineage):
-            all_blending = store.rows("blending")
-            for n in lineage:
-                if n["module"] == "blending":
-                    blend = store.find("blending", n["entry_id"])
-                    if blend and blend.get("status") != "已确认":
-                        failures.append(f"拼配配方 {n['entry_id']} 未确认为已确认")
-
-        if failures:
-            return False, "；".join(failures)
-        return True, "门禁通过"
-
-    def get_gate_detail(self, batch_no: str) -> dict[str, Any]:
-        """获取批次门禁的详细检查结果。"""
-        ok, msg = self.check_gate(batch_no)
-        all_testing = store.rows("testing")
-        all_certification = store.rows("certification")
-
-        return {
-            "batch_no": batch_no,
-            "passed": ok,
-            "message": msg,
-            "testing_checks": {
-                "total": len(all_testing),
-                "confirmed": len([r for r in all_testing if r.get("status") == "已确认"]),
-            },
-            "certification_checks": {
-                "total": len(all_certification),
-                "confirmed": len([r for r in all_certification if r.get("status") == "已确认"]),
-            },
-        }
 
     # ── 追溯链 ──
 

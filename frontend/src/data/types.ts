@@ -14,6 +14,8 @@ export type ModuleMeta = {
   entity: string
   desc: string
   fields: string[]
+  /** 可以不填的字段：未填批次的历史检测报告允许保留，之后由品控核对归属。 */
+  optionalFields?: string[]
   statuses: string[]
   actions: string[]
   actionTargets: Record<string, string>

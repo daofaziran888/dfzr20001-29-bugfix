@@ -29,10 +29,10 @@ class ShipmentService(BaseModuleService):
         if action == "确认发运":
             batch_no = entry.get("批次号", "")
             if batch_no:
-                # 检测报告门禁
-                all_testing = [r for r in store.rows("testing") if r.get("status") == "已确认"]
-                if not all_testing:
-                    return False, "缺少已签收的检测报告，不允许确认发运"
+                # 检测报告门禁：只认明确归属本批的已签收报告
+                from app.services.testing import TestingService
+                if not TestingService().has_valid_report(batch_no):
+                    return False, "缺少明确归属本批已签收的检测报告，不允许确认发运"
 
                 # 认证资质门禁（有效期检查）
                 from datetime import datetime
